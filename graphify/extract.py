@@ -59,7 +59,7 @@ from graphify.extractors.base import (  # noqa: F401
     set_active_scan_root,
 )
 from graphify.extractors.apex import extract_apex  # noqa: F401
-from graphify.extractors.apexlang import DatabaseMirror, extract_apexlang  # noqa: F401
+from graphify.extractors.apexlang import APEXLANG_CORPUS, ApexlangCorpus, DatabaseMirror, extract_apexlang
 from graphify.extractors.bash import extract_bash  # noqa: F401
 from graphify.extractors.blade import extract_blade  # noqa: F401
 from graphify.extractors.cobol import extract_cobol, resolve_cobol_copybook_performs  # noqa: F401
@@ -12367,11 +12367,14 @@ def _safe_extract_with_xaml_root(extractor, path: Path, root: Path) -> dict:
         set_active_scan_root(previous_root)
 
 
-def _worker_init(language_overrides: dict[str, str]) -> None:
+def _worker_init(
+    language_overrides: dict[str, str], apexlang_corpus: ApexlangCorpus | None = None,
+) -> None:
     """Pool initializer. Under ``spawn`` a worker re-imports the package and
     starts with no overrides; hand it the parent's so `_get_extractor` and the
     cache key agree across processes (#2961)."""
     set_language_overrides(language_overrides)
+    APEXLANG_CORPUS.set(apexlang_corpus)
 
 
 # APEXlang edges depend on sibling mirror files outside the cache's source hash.
@@ -12555,11 +12558,13 @@ def _extract_parallel(
     done_count = 0
     failed: list[int] = []  # positions into uncached_work whose future failed
     _PROGRESS_INTERVAL = 100
+    corpus = APEXLANG_CORPUS.get()
+    initargs = (get_language_overrides(), corpus) if corpus is not None else (get_language_overrides(),)
     try:
         with concurrent.futures.ProcessPoolExecutor(
             max_workers=max_workers,
             initializer=_worker_init,
-            initargs=(get_language_overrides(),),
+            initargs=initargs,
         ) as pool:
             futures = {
                 pool.submit(extract_file, item): pos
@@ -12692,6 +12697,7 @@ def extract(
     resolution_context_edges: list[dict] | None = None,
     release_parse_memo: bool = False,
     refresh_astro_cache: bool = False,
+    apexlang_corpus: list[Path] | None = None,
 ) -> dict:
     """Extract AST nodes and edges from a list of code files.
 
@@ -12737,6 +12743,9 @@ def extract(
             nothing to release.
         refresh_astro_cache: reparse Astro files after a JS/TS resolver input
             changes. Fresh results replace the ordinary per-file AST cache.
+        apexlang_corpus: eligible code paths including unchanged files, for
+            APEXlang application headers and database mirror resolution.
+            Defaults to the extraction batch.
     """
     paths = [Path(p) for p in paths]
     if resolution_context_nodes:
@@ -12895,20 +12904,31 @@ def extract(
                 flush=True,
             )
             parallel = False
-        ran_parallel = False
-        if parallel and len(uncached_work) >= _PARALLEL_THRESHOLD:
-            refresh_options = {"refresh_astro_cache": True} if refresh_astro_cache else {}
-            ran_parallel = _extract_parallel(
-                uncached_work, per_file, root, max_workers, total, cache_location, **refresh_options
-            )
-        if not ran_parallel:
-            # #2444: only re-extract what the pool didn't finish. A pool that
-            # breaks mid-run has already filled some per_file slots; redoing
-            # the whole batch would throw that work away.
-            _extract_sequential(
-                [(i, p) for (i, p) in uncached_work if per_file[i] is None],
-                per_file, root, total, cache_location,
-            )
+        corpus = None
+        if any(effective_suffix(path).lower() == ".apx" for _, path in uncached_work):
+            corpus_paths = paths if apexlang_corpus is None else apexlang_corpus
+            corpus = ApexlangCorpus(frozenset(
+                Path(os.path.abspath(path))
+                for path in corpus_paths if path.suffix.lower() in {".apx", ".sql"}
+            ))
+        token = APEXLANG_CORPUS.set(corpus)
+        try:
+            ran_parallel = False
+            if parallel and len(uncached_work) >= _PARALLEL_THRESHOLD:
+                refresh_options = {"refresh_astro_cache": True} if refresh_astro_cache else {}
+                ran_parallel = _extract_parallel(
+                    uncached_work, per_file, root, max_workers, total, cache_location, **refresh_options
+                )
+            if not ran_parallel:
+                # #2444: only re-extract what the pool didn't finish. A pool that
+                # breaks mid-run has already filled some per_file slots; redoing
+                # the whole batch would throw that work away.
+                _extract_sequential(
+                    [(i, p) for (i, p) in uncached_work if per_file[i] is None],
+                    per_file, root, total, cache_location,
+                )
+        finally:
+            APEXLANG_CORPUS.reset(token)
 
     # Fill any remaining None slots. With the #2444/#2445 handling above this
     # is unreachable; the error marker keeps any regression loud (and out of
