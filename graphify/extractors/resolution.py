@@ -4967,9 +4967,17 @@ def _java_import_rows(root_node, source: bytes) -> list[tuple[str, str, int]]:
 def _go_import_path_for_file(
     source_file: str | Path,
     root: Path,
-    module_cache: dict[Path, str | None] | None = None,
+    module_cache: dict[Path, tuple[Path, str] | None] | None = None,
 ) -> str | None:
-    """Return the canonical Go import path for a source file inside a module."""
+    """Return the canonical Go import path for a source file inside a module.
+
+    ``module_cache`` maps each directory already walked to its owning module
+    as ``(module_dir, module_path)``, or ``None`` when the walk stopped without
+    one (no go.mod up to the filesystem root, or a go.mod with no ``module``
+    line). Every directory on a walk shares the walk's answer, so caching them
+    all lets sibling packages stop at the first directory a previous walk saw
+    instead of probing each ancestor for go.mod again.
+    """
     cache = module_cache if module_cache is not None else {}
     path = Path(source_file)
     if not path.is_absolute():
@@ -4979,14 +4987,13 @@ def _go_import_path_for_file(
     except OSError:
         directory = path.absolute().parent
 
-    module_dir: Path | None = None
-    module_path: str | None = None
+    module: tuple[Path, str] | None = None
+    walked: list[Path] = []
     for candidate in (directory, *directory.parents):
         if candidate in cache:
-            cached = cache[candidate]
-            if cached:
-                module_dir, module_path = candidate, cached
+            module = cache[candidate]
             break
+        walked.append(candidate)
         go_mod = candidate / "go.mod"
         if not go_mod.is_file():
             continue
@@ -4997,13 +5004,14 @@ def _go_import_path_for_file(
             )
         except (OSError, UnicodeError):
             match = None
-        module_dir = candidate
-        module_path = match.group(1) if match else None
-        cache[candidate] = module_path
+        module = (candidate, match.group(1)) if match else None
         break
+    for walked_dir in walked:
+        cache[walked_dir] = module
 
-    if not module_dir or not module_path:
+    if module is None:
         return None
+    module_dir, module_path = module
     try:
         relative_dir = directory.relative_to(module_dir)
     except ValueError:
@@ -5039,7 +5047,7 @@ def _resolve_go_type_references(
     definition_edges = all_edges + (resolution_context_edges or [])
     contained = {edge.get("target") for edge in definition_edges
                  if edge.get("relation") == "contains"}
-    module_cache: dict[Path, str | None] = {}
+    module_cache: dict[Path, tuple[Path, str] | None] = {}
     fqn_to_ids: dict[str, list[str]] = {}
     for node in definition_nodes:
         source_file = str(node.get("source_file") or "")
