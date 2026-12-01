@@ -14327,7 +14327,7 @@ def extract(
                 {Path(target_file).resolve()} if target_file is not None
                 else {Path(p) for p in python_module_alias_files.get(_make_id(module_name), ())}
             )
-        if callee in _LANGUAGE_BUILTIN_GLOBALS:
+        if callee in _LANGUAGE_BUILTIN_GLOBALS and python_import_files is None:
             continue
         # Skip member-call callees: obj.log() → "log" has no import evidence
         # and collides with any top-level function named "log" in the corpus.
